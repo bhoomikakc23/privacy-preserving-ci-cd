@@ -1,0 +1,9 @@
+
+.env
+.env.*
+!.env.example
+
+*.log
+secrets.json
+reports/*
+!reports/.gitkeep
