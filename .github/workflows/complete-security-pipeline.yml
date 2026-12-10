@@ -1,3 +1,4 @@
+
 name: Complete Privacy Security Pipeline
 
 on:
@@ -22,25 +23,46 @@ jobs:
           fetch-depth: 0
 
       - name: Run Gitleaks
+        id: gitleaks
+        continue-on-error: true
         uses: gitleaks/gitleaks-action@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_CONFIG: .gitleaks.toml
 
       - name: Run TruffleHog
+        id: trufflehog
+        continue-on-error: true
         uses: trufflesecurity/trufflehog@main
         with:
-          extra_args: --results=verified,unknown
+          extra_args: --results=verified,unknown --fail
+
+      - name: Generate OPA Input from Scan Results
+        if: always()
+        env:
+          GITLEAKS_PASSED: ${{ steps.gitleaks.outcome == 'success' }}
+          TRUFFLEHOG_PASSED: ${{ steps.trufflehog.outcome == 'success' }}
+        run: |
+          cat > input.json <<EOF
+          {
+            "gitleaks_passed": $GITLEAKS_PASSED,
+            "trufflehog_passed": $TRUFFLEHOG_PASSED
+          }
+          EOF
+          cat input.json
 
       - name: Install OPA
+        if: always()
         run: |
           curl -L -o opa https://openpolicyagent.org/downloads/latest/opa_linux_amd64_static
           chmod +x opa
 
       - name: Evaluate OPA Policy
+        if: always()
         run: |
-          ./opa eval \
-            --fail \
+          RESULT=$(./opa eval --format raw \
             -d policies/security.rego \
             -i input.json \
-            "data.cicd.security.allow == true"
+            "data.cicd.security.allow")
+          echo "OPA decision: $RESULT"
+          test "$RESULT" = "true"
