@@ -1,0 +1,5 @@
+{
+  "gitleaks_passed": true,
+  "trufflehog_passed": true,
+  "vault_access": true
+}
