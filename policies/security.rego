@@ -7,4 +7,5 @@ default allow := false
 allow if {
     input.gitleaks_passed == true
     input.trufflehog_passed == true
+    input.vault_passed == true
 }

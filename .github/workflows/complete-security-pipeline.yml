@@ -22,6 +22,7 @@ jobs:
         with:
           fetch-depth: 0
 
+      # 1. Gitleaks secret detection
       - name: Run Gitleaks
         id: gitleaks
         continue-on-error: true
@@ -30,6 +31,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_CONFIG: .gitleaks.toml
 
+      # 2. TruffleHog secret scanning
       - name: Run TruffleHog
         id: trufflehog
         continue-on-error: true
@@ -37,26 +39,134 @@ jobs:
         with:
           extra_args: --results=verified,unknown
 
+      # 3. HashiCorp Vault access control testing
+      - name: HashiCorp Vault Access Control Test
+        id: vault
+        continue-on-error: true
+        run: |
+          set -eu
+
+          echo "Starting temporary Vault server..."
+
+          docker run -d \
+            --name vault-ci \
+            -p 8200:8200 \
+            -e VAULT_DEV_ROOT_TOKEN_ID=root \
+            hashicorp/vault:1.20 \
+            server -dev -dev-listen-address=0.0.0.0:8200
+
+          echo "Waiting for Vault..."
+
+          READY=false
+
+          for i in $(seq 1 30); do
+            if docker exec \
+              -e VAULT_ADDR=http://127.0.0.1:8200 \
+              vault-ci vault status >/dev/null 2>&1; then
+              READY=true
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$READY" != "true" ]; then
+            echo "::error::Vault server did not become ready"
+            exit 1
+          fi
+
+          echo "Vault server is ready."
+
+          echo "Creating application secret..."
+
+          docker exec \
+            -e VAULT_ADDR=http://127.0.0.1:8200 \
+            -e VAULT_TOKEN=root \
+            vault-ci vault kv put secret/myapp \
+            username=demo password=DemoPassword123
+
+          echo "Applying restricted policy..."
+
+          docker exec -i \
+            -e VAULT_ADDR=http://127.0.0.1:8200 \
+            -e VAULT_TOKEN=root \
+            vault-ci vault policy write myapp-readonly - \
+            < myapp-policy.hcl
+
+          echo "Creating restricted token..."
+
+          RESTRICTED_TOKEN=$(docker exec \
+            -e VAULT_ADDR=http://127.0.0.1:8200 \
+            -e VAULT_TOKEN=root \
+            vault-ci vault token create \
+            -policy=myapp-readonly -format=json |
+            jq -r '.auth.client_token')
+
+          if [ -z "$RESTRICTED_TOKEN" ] || [ "$RESTRICTED_TOKEN" = "null" ]; then
+            echo "::error::Failed to create restricted token"
+            exit 1
+          fi
+
+          echo "TEST 1: Authorized access"
+
+          docker exec \
+            -e VAULT_ADDR=http://127.0.0.1:8200 \
+            -e VAULT_TOKEN="$RESTRICTED_TOKEN" \
+            vault-ci vault kv get secret/myapp >/dev/null
+
+          echo "PASS: Authorized access granted"
+
+          echo "TEST 2: Unauthorized access"
+
+          if RESULT=$(docker exec \
+            -e VAULT_ADDR=http://127.0.0.1:8200 \
+            -e VAULT_TOKEN="$RESTRICTED_TOKEN" \
+            vault-ci vault kv get secret/anotherapp 2>&1); then
+
+            echo "::error::Unauthorized access was unexpectedly allowed"
+            exit 1
+
+          else
+            echo "$RESULT"
+
+            if echo "$RESULT" | grep -qi "permission denied"; then
+              echo "PASS: Unauthorized access blocked"
+            else
+              echo "::error::Unexpected Vault error"
+              exit 1
+            fi
+          fi
+
+          echo "Vault access control tests completed successfully"
+
+      # 4. Generate OPA input from actual step results
       - name: Generate OPA Input from Scan Results
         if: always()
         env:
           GITLEAKS_PASSED: ${{ steps.gitleaks.outcome == 'success' }}
           TRUFFLEHOG_PASSED: ${{ steps.trufflehog.outcome == 'success' }}
+          VAULT_PASSED: ${{ steps.vault.outcome == 'success' }}
         run: |
           cat > input.json <<EOF
           {
             "gitleaks_passed": $GITLEAKS_PASSED,
-            "trufflehog_passed": $TRUFFLEHOG_PASSED
+            "trufflehog_passed": $TRUFFLEHOG_PASSED,
+            "vault_passed": $VAULT_PASSED
           }
           EOF
+
+          echo "Generated OPA input:"
           cat input.json
 
+      # 5. Install OPA
       - name: Install OPA
         if: always()
         run: |
-          curl -L -o opa https://openpolicyagent.org/downloads/latest/opa_linux_amd64_static
+          curl -fsSL -o opa \
+            https://openpolicyagent.org/downloads/latest/opa_linux_amd64_static
           chmod +x opa
+          ./opa version
 
+      # 6. Evaluate security policy
       - name: Evaluate OPA Policy
         if: always()
         run: |
@@ -64,5 +174,14 @@ jobs:
             -d policies/security.rego \
             -i input.json \
             "data.cicd.security.allow")
-          echo "OPA decision: $RESULT"
-          test "$RESULT" = "true"
+
+          echo "=================================="
+          echo "OPA SECURITY DECISION: $RESULT"
+          echo "=================================="
+
+          if [ "$RESULT" = "true" ]; then
+            echo "SECURITY POLICY PASSED"
+          else
+            echo "::error::SECURITY POLICY DENIED"
+            exit 1
+          fi
